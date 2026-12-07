@@ -39,6 +39,12 @@ function makeVideo() {
   video.setAttribute("playsinline", "");
   video.setAttribute("webkit-playsinline", "");
   video.preload = "auto";
+  // Safari (and every iPhone browser) freezes a video that is not in the page:
+  // it reports "playing" but never advances. Keep it in the DOM, tiny and invisible.
+  video.setAttribute("aria-hidden", "true");
+  video.style.cssText =
+    "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1";
+  document.body.appendChild(video);
   return video;
 }
 
@@ -161,6 +167,24 @@ async function start() {
     u.value = targetOpacity > u.value ? Math.min(1, u.value + step) : Math.max(0, u.value - step);
     renderer.render(scene, camera);
   });
+
+  // Add ?debug to the URL to see live tracking and video state on the phone.
+  if (new URLSearchParams(location.search).has("debug")) {
+    const panel = document.createElement("pre");
+    panel.style.cssText =
+      "position:fixed;top:8px;left:8px;z-index:20;margin:0;padding:8px 10px;border-radius:8px;" +
+      "background:rgba(0,0,0,0.7);color:#9f9;font:12px/1.4 ui-monospace,monospace;pointer-events:none";
+    document.body.appendChild(panel);
+    setInterval(() => {
+      const cam = mindar.video;
+      panel.textContent =
+        `camera ${cam.videoWidth}x${cam.videoHeight} ${cam.paused ? "PAUSED" : "live"}\n` +
+        `card   ${state.tracking ? "TRACKING" : "searching"} (found ${state.found}, lost ${state.lost})\n` +
+        `clip   t=${video.currentTime.toFixed(2)}s ${video.paused ? "paused" : "playing"} rs=${video.readyState}` +
+        `${video.error ? " ERR " + video.error.code : ""}\n` +
+        `fade   ${material.uniforms.uOpacity.value.toFixed(2)}`;
+    }, 250);
+  }
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) video.pause();
