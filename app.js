@@ -1,13 +1,21 @@
 import * as THREE from "three";
 import { MindARThree } from "./lib/mindar/mindar-image-three.prod.js";
 
+// The postcards, in the order they were compiled into assets/cards.mind (target i = anchor i).
+// Each has assets/cards/<slug>/clip.mp4 and overlay.png (title and QR panel on transparent).
+const CARDS = [
+  "jerusalem", "tel-aviv", "dead-sea", "eilat", "masada", "haifa",
+  "galilee", "jaffa", "shuk", "negev", "hermon",
+];
+const cardAsset = (slug, file) => `assets/cards/${slug}/${file}`;
+
 // Card geometry, measured from the printed artwork (height / width).
 const CARD_ASPECT = 9 / 16;
 // Where the video frame sits on the card, in card UV space (0..1).
 // The photo fills the whole card, so the video covers it edge to edge.
 const VIDEO_RECT = { x: 0, y: 0, w: 1, h: 1 };
 const FADE_SECONDS = 0.35;
-// The clip plays the sunset once, then loops its night section (it is built to loop
+// Every clip plays the sunset once, then loops its night section (it is built to loop
 // seamlessly from LOOP_START to the end). Its first frame matches the printed photo.
 const LOOP_START = 10.5;
 // Looking away for longer than this replays the sunset from the start next time.
@@ -50,7 +58,8 @@ function fail(message) {
 
 function makeVideo() {
   const video = document.createElement("video");
-  video.src = "assets/jerusalem.mp4";
+  // A one-frame placeholder, so the tap can unlock playback before we know which card it is.
+  video.src = "assets/blank.mp4";
   video.crossOrigin = "anonymous";
   video.loop = false;
   video.muted = true;
@@ -121,7 +130,8 @@ async function start() {
 
   const mindar = new MindARThree({
     container: $("ar"),
-    imageTargetSrc: "assets/postcard.mind",
+    imageTargetSrc: "assets/cards.mind",
+    maxTrack: 1,
     uiLoading: "no",
     uiScanning: "no",
     uiError: "no",
@@ -139,16 +149,28 @@ async function start() {
   videoTexture.magFilter = THREE.LinearFilter;
   videoTexture.generateMipmaps = false;
 
-  const overlayTexture = await new THREE.TextureLoader().loadAsync("assets/overlay.png");
-  overlayTexture.minFilter = THREE.LinearFilter;
-  overlayTexture.generateMipmaps = false;
+  // Overlays load on first sight of each card and stay cached.
+  const loader = new THREE.TextureLoader();
+  const overlays = new Map();
+  const overlayFor = (slug) => {
+    if (!overlays.has(slug)) {
+      overlays.set(slug, loader.loadAsync(cardAsset(slug, "overlay.png")).then((tex) => {
+        tex.minFilter = THREE.LinearFilter;
+        tex.generateMipmaps = false;
+        return tex;
+      }));
+    }
+    return overlays.get(slug);
+  };
 
-  const material = makeMaterial(videoTexture, overlayTexture);
+  const material = makeMaterial(videoTexture, null);
   const plane = new THREE.Mesh(new THREE.PlaneGeometry(1, CARD_ASPECT), material);
 
-  // The plane follows the anchor, but keeps its last pose when tracking drops,
-  // so a brief loss fades the video out in place instead of popping it off.
-  const anchor = mindar.addAnchor(0);
+  // One plane, shown on whichever card is in view. It follows that card's anchor, but keeps
+  // its last pose when tracking drops, so a brief loss fades the video out in place.
+  const anchors = CARDS.map((_, i) => mindar.addAnchor(i));
+  let active = -1; // index of the card the plane belongs to
+  let ready = false; // the active card's overlay is loaded and its clip is set
   const holder = new THREE.Group();
   holder.matrixAutoUpdate = false;
   holder.add(plane);
@@ -183,7 +205,7 @@ async function start() {
     return t * t * (3 - 2 * t);
   };
   const stabilize = (dt) => {
-    const target = anchor.group.matrix;
+    const target = anchors[active].group.matrix;
     target.decompose(raw.p, raw.q, raw.s);
     if (snap || !STABILIZE) {
       shown.p.copy(raw.p);
@@ -207,27 +229,53 @@ async function start() {
 
   let targetOpacity = 0;
   let lostAt = 0;
-  anchor.onTargetFound = () => {
-    state.found += 1;
-    state.tracking = true;
-    targetOpacity = 1;
-    hint.classList.add("off");
-    // After a real loss, jump straight to the new pose instead of sliding across the screen.
-    if (!lostAt || performance.now() - lostAt > 400) snap = true;
-    if (lostAt && performance.now() - lostAt > REPLAY_AFTER_SECONDS * 1000) video.currentTime = 0;
-    video.play().catch((err) => console.warn("play failed", err));
-  };
-  anchor.onTargetLost = () => {
-    state.lost += 1;
-    state.tracking = false;
-    targetOpacity = 0;
-    lostAt = performance.now();
-    hint.classList.remove("off");
+  // Switches the plane to card i: its overlay, and its clip from the start.
+  const switchTo = async (i) => {
+    active = i;
+    ready = false;
+    state.card = CARDS[i];
+    snap = true;
+    material.uniforms.uOpacity.value = 0;
     video.pause();
+    // Draw nothing until the new clip has a frame: an empty video upload is a WebGL error in Safari.
+    const firstFrame = new Promise((resolve) => video.addEventListener("loadeddata", resolve, { once: true }));
+    video.src = cardAsset(CARDS[i], "clip.mp4");
+    video.load();
+    const [tex] = await Promise.all([overlayFor(CARDS[i]), firstFrame]);
+    if (active !== i) return; // another card took over while this one loaded
+    material.uniforms.uOverlay.value = tex;
+    ready = true;
+    if (state.tracking) video.play().catch((err) => console.warn("play failed", err));
   };
+  anchors.forEach((anchor, i) => {
+    anchor.onTargetFound = () => {
+      state.found += 1;
+      state.tracking = true;
+      targetOpacity = 1;
+      hint.classList.add("off");
+      if (i !== active) {
+        switchTo(i).catch((err) => console.error("card switch failed", err));
+        return;
+      }
+      // After a real loss, jump straight to the new pose instead of sliding across the screen.
+      if (!lostAt || performance.now() - lostAt > 400) snap = true;
+      if (lostAt && performance.now() - lostAt > REPLAY_AFTER_SECONDS * 1000) video.currentTime = 0;
+      if (ready) video.play().catch((err) => console.warn("play failed", err));
+    };
+    anchor.onTargetLost = () => {
+      if (i !== active) return;
+      state.lost += 1;
+      state.tracking = false;
+      targetOpacity = 0;
+      lostAt = performance.now();
+      hint.classList.remove("off");
+      video.pause();
+    };
+  });
 
   // Loop the night section. Jump a moment before the end to avoid a stall on "ended".
   const loopNight = () => {
+    if (!ready) return;
     video.currentTime = LOOP_START;
     if (state.tracking) video.play().catch(() => {});
   };
@@ -266,8 +314,9 @@ async function start() {
     const dt = clock.getDelta();
     const u = material.uniforms.uOpacity;
     const step = dt / FADE_SECONDS;
-    u.value = targetOpacity > u.value ? Math.min(1, u.value + step) : Math.max(0, u.value - step);
-    if (state.tracking) {
+    const goal = ready ? targetOpacity : 0;
+    u.value = goal > u.value ? Math.min(1, u.value + step) : Math.max(0, u.value - step);
+    if (state.tracking && active >= 0) {
       stabilize(Math.min(dt, 0.1));
       hasPose = true;
     }
@@ -287,7 +336,7 @@ async function start() {
       const cam = mindar.video;
       panel.textContent =
         `camera ${cam.videoWidth}x${cam.videoHeight} ${cam.paused ? "PAUSED" : "live"}\n` +
-        `card   ${state.tracking ? "TRACKING" : "searching"} (found ${state.found}, lost ${state.lost})\n` +
+        `card   ${state.card ?? "-"} ${state.tracking ? "TRACKING" : "searching"} (found ${state.found}, lost ${state.lost})\n` +
         `clip   t=${video.currentTime.toFixed(2)}s ${video.paused ? "paused" : "playing"} rs=${video.readyState}` +
         `${video.error ? " ERR " + video.error.code : ""}\n` +
         `fade   ${material.uniforms.uOpacity.value.toFixed(2)}`;
