@@ -7,6 +7,19 @@ const CARD_ASPECT = 9 / 16;
 // The photo fills the whole card, so the video covers it edge to edge.
 const VIDEO_RECT = { x: 0, y: 0, w: 1, h: 1 };
 const FADE_SECONDS = 0.35;
+// The clip plays the sunset once, then loops its night section (it is built to loop
+// seamlessly from LOOP_START to the end). Its first frame matches the printed photo.
+const LOOP_START = 10.5;
+// Looking away for longer than this replays the sunset from the start next time.
+const REPLAY_AFTER_SECONDS = 3;
+// Pose smoothing (MindAR one-euro filter, time in ms). Cutoff 0.001 = 1 Hz when still;
+// beta raises the cutoff with speed so the overlay keeps up when the phone moves.
+// Both can be overridden from the URL (?minCF=…&beta=…) for testing on a phone.
+const params = new URLSearchParams(location.search);
+const FILTER_MIN_CF = Number(params.get("minCF")) || 0.001;
+const FILTER_BETA = Number(params.get("beta")) || 5000;
+// Ask for a sharper camera feed than the browser default (often 640x480).
+const CAMERA_IDEAL = { width: { ideal: 1280 }, height: { ideal: 720 } };
 
 const $ = (id) => document.getElementById(id);
 const intro = $("intro");
@@ -31,7 +44,7 @@ function makeVideo() {
   const video = document.createElement("video");
   video.src = "assets/jerusalem.mp4";
   video.crossOrigin = "anonymous";
-  video.loop = true;
+  video.loop = false;
   video.muted = true;
   video.defaultMuted = true;
   video.playsInline = true;
@@ -104,10 +117,10 @@ async function start() {
     uiLoading: "no",
     uiScanning: "no",
     uiError: "no",
-    filterMinCF: 0.0001,
-    filterBeta: 0.001,
-    warmupTolerance: 3,
-    missTolerance: 8,
+    filterMinCF: FILTER_MIN_CF,
+    filterBeta: FILTER_BETA,
+    warmupTolerance: 2,
+    missTolerance: 6,
   });
   const { renderer, scene, camera } = mindar;
   window.__mindar = mindar; // read by the automated test
@@ -125,23 +138,52 @@ async function start() {
   const material = makeMaterial(videoTexture, overlayTexture);
   const plane = new THREE.Mesh(new THREE.PlaneGeometry(1, CARD_ASPECT), material);
 
+  // The plane follows the anchor, but keeps its last pose when tracking drops,
+  // so a brief loss fades the video out in place instead of popping it off.
   const anchor = mindar.addAnchor(0);
-  anchor.group.add(plane);
+  const holder = new THREE.Group();
+  holder.matrixAutoUpdate = false;
+  holder.add(plane);
+  scene.add(holder);
+  let hasPose = false;
 
   let targetOpacity = 0;
+  let lostAt = 0;
   anchor.onTargetFound = () => {
     state.found += 1;
     state.tracking = true;
     targetOpacity = 1;
     hint.classList.add("off");
+    if (lostAt && performance.now() - lostAt > REPLAY_AFTER_SECONDS * 1000) video.currentTime = 0;
     video.play().catch((err) => console.warn("play failed", err));
   };
   anchor.onTargetLost = () => {
     state.lost += 1;
     state.tracking = false;
     targetOpacity = 0;
+    lostAt = performance.now();
     hint.classList.remove("off");
     video.pause();
+  };
+
+  // Loop the night section. Jump a moment before the end to avoid a stall on "ended".
+  const loopNight = () => {
+    video.currentTime = LOOP_START;
+    if (state.tracking) video.play().catch(() => {});
+  };
+  video.addEventListener("ended", loopNight);
+
+  const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = (constraints) => {
+    if (constraints && constraints.video && typeof constraints.video === "object") {
+      constraints = { ...constraints, video: { ...CAMERA_IDEAL, ...constraints.video } };
+    }
+    return getUserMedia(constraints).catch((err) => {
+      if (err && err.name === "OverconstrainedError") {
+        return getUserMedia({ audio: false, video: { facingMode: "environment" } });
+      }
+      throw err;
+    });
   };
 
   try {
@@ -165,6 +207,13 @@ async function start() {
     const u = material.uniforms.uOpacity;
     const step = dt / FADE_SECONDS;
     u.value = targetOpacity > u.value ? Math.min(1, u.value + step) : Math.max(0, u.value - step);
+    if (state.tracking) {
+      holder.matrix.copy(anchor.group.matrix);
+      holder.matrixWorldNeedsUpdate = true;
+      hasPose = true;
+    }
+    holder.visible = hasPose && u.value > 0;
+    if (video.duration && video.currentTime > video.duration - 0.04) loopNight();
     renderer.render(scene, camera);
   });
 
