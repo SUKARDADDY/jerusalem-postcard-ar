@@ -126,6 +126,14 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
   </style>
+  <script>
+    // Tracking settings read by the patched MindAR build in lib/mindar (see README).
+    (() => {
+      const q = new URLSearchParams(location.search);
+      const n = (k) => (q.has(k) ? Number(q.get(k)) : undefined);
+      window.MINDAR_TUNING = { fov: n("fov"), search: n("search") };
+    })();
+  </script>
   <script type="importmap">
     {
       "imports": {
