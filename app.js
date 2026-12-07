@@ -16,8 +16,16 @@ const REPLAY_AFTER_SECONDS = 3;
 // beta raises the cutoff with speed so the overlay keeps up when the phone moves.
 // Both can be overridden from the URL (?minCF=…&beta=…) for testing on a phone.
 const params = new URLSearchParams(location.search);
-const FILTER_MIN_CF = Number(params.get("minCF")) || 0.001;
-const FILTER_BETA = Number(params.get("beta")) || 5000;
+const num = (key, fallback) => (params.has(key) ? Number(params.get(key)) : fallback);
+const FILTER_MIN_CF = num("minCF", 0.001);
+const FILTER_BETA = num("beta", 1000);
+// Screen-space stabilizer on top of MindAR's filter. Tracker noise and hand tremor make the
+// raw pose wobble by a pixel or two; inside DEADBAND_PX the overlay holds perfectly still,
+// past FULL_PX it follows at FOLLOW_RATE (per second), and it eases between the two.
+const STABILIZE = params.get("stab") !== "0";
+const DEADBAND_PX = num("dead", 2);
+const FULL_PX = num("full", 7);
+const FOLLOW_RATE = num("rate", 80);
 // Ask for a sharper camera feed than the browser default (often 640x480).
 const CAMERA_IDEAL = { width: { ideal: 1280 }, height: { ideal: 720 } };
 
@@ -146,6 +154,56 @@ async function start() {
   holder.add(plane);
   scene.add(holder);
   let hasPose = false;
+  let snap = true;
+
+  // Pose shown on screen, eased toward MindAR's pose each frame.
+  const shown = { p: new THREE.Vector3(), q: new THREE.Quaternion(), s: new THREE.Vector3() };
+  const raw = { p: new THREE.Vector3(), q: new THREE.Quaternion(), s: new THREE.Vector3() };
+  const shownMatrix = new THREE.Matrix4();
+  const halfH = CARD_ASPECT / 2;
+  const cardCorners = [[-0.5, -halfH], [0.5, -halfH], [0.5, halfH], [-0.5, halfH]].map(
+    ([x, y]) => new THREE.Vector3(x, y, 0),
+  );
+  const va = new THREE.Vector3();
+  const vb = new THREE.Vector3();
+  // Largest on-screen distance (CSS px) between the card corners under two poses.
+  const cornerGap = (ma, mb) => {
+    const w = renderer.domElement.clientWidth / 2;
+    const h = renderer.domElement.clientHeight / 2;
+    let gap = 0;
+    for (const c of cardCorners) {
+      va.copy(c).applyMatrix4(ma).project(camera);
+      vb.copy(c).applyMatrix4(mb).project(camera);
+      gap = Math.max(gap, Math.hypot((va.x - vb.x) * w, (va.y - vb.y) * h));
+    }
+    return gap;
+  };
+  const smooth01 = (a, b, x) => {
+    const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  const stabilize = (dt) => {
+    const target = anchor.group.matrix;
+    target.decompose(raw.p, raw.q, raw.s);
+    if (snap || !STABILIZE) {
+      shown.p.copy(raw.p);
+      shown.q.copy(raw.q);
+      shown.s.copy(raw.s);
+      snap = false;
+    } else {
+      shownMatrix.compose(shown.p, shown.q, shown.s);
+      const gap = cornerGap(target, shownMatrix);
+      const rate = FOLLOW_RATE * smooth01(DEADBAND_PX, FULL_PX, gap);
+      const k = 1 - Math.exp(-rate * dt);
+      if (k > 0) {
+        shown.p.lerp(raw.p, k);
+        shown.q.slerp(raw.q, k);
+        shown.s.lerp(raw.s, k);
+      }
+    }
+    holder.matrix.compose(shown.p, shown.q, shown.s);
+    holder.matrixWorldNeedsUpdate = true;
+  };
 
   let targetOpacity = 0;
   let lostAt = 0;
@@ -154,6 +212,8 @@ async function start() {
     state.tracking = true;
     targetOpacity = 1;
     hint.classList.add("off");
+    // After a real loss, jump straight to the new pose instead of sliding across the screen.
+    if (!lostAt || performance.now() - lostAt > 400) snap = true;
     if (lostAt && performance.now() - lostAt > REPLAY_AFTER_SECONDS * 1000) video.currentTime = 0;
     video.play().catch((err) => console.warn("play failed", err));
   };
@@ -208,8 +268,7 @@ async function start() {
     const step = dt / FADE_SECONDS;
     u.value = targetOpacity > u.value ? Math.min(1, u.value + step) : Math.max(0, u.value - step);
     if (state.tracking) {
-      holder.matrix.copy(anchor.group.matrix);
-      holder.matrixWorldNeedsUpdate = true;
+      stabilize(Math.min(dt, 0.1));
       hasPose = true;
     }
     holder.visible = hasPose && u.value > 0;
